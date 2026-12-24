@@ -1,0 +1,385 @@
+
+import json
+import os
+import urllib.request
+import urllib.error
+import wave
+import tempfile
+import subprocess
+import sys
+import winsound
+import webbrowser
+import re
+from pycaw.pycaw import AudioUtilities
+import pyautogui
+import ctypes
+
+import sounddevice as sd
+import numpy as np
+from faster_whisper import WhisperModel
+
+MODEL = "llama3.2:3b"
+MEMORY_FILE = "jarvis_memory.json"
+
+
+
+SYSTEM_PROMPT = """
+You are JARVIS, my personal AI assistant.
+
+The user speaks Dutch.
+You understand Dutch, but you MUST ALWAYS respond in English.
+
+STRICT RULES:
+- Every response must be in English.
+- Never answer in Dutch.
+- Never copy the language of the user.
+- Keep answers natural, clear and concise.
+- Do not claim to have performed actions you haven't performed.
+
+Example:
+User: Hoe gaat het met je?
+Assistant: I'm doing very well, sir. How may I assist you?
+"""
+
+
+
+
+
+# Spraakherkenning draait lokaal op je pc
+
+whisper = WhisperModel(
+    "small",
+    device="cpu",
+    compute_type="int8"
+)
+
+
+VOICE_MODEL = "en_US-ryan-medium"
+
+def speak(text):
+    with tempfile.TemporaryDirectory() as folder:
+        audio_file = os.path.join(folder, "jarvis_voice.wav")
+
+        subprocess.run(
+            [
+                sys.executable,
+                "-m", "piper",
+                "-m", VOICE_MODEL,
+                "-f", audio_file,
+                "--", text
+            ],
+            check=True
+        )
+
+        winsound.PlaySound(
+            audio_file,
+            winsound.SND_FILENAME
+        )
+
+
+def listen():
+    print("\n🎤 Jarvis luistert 7 seconden...")
+
+    sample_rate = 16000
+    duration = 7
+
+    audio = sd.rec(
+        int(duration * sample_rate),
+        samplerate=sample_rate,
+        channels=1,
+        dtype="int16"
+    )
+    sd.wait()
+
+    with tempfile.NamedTemporaryFile(
+        suffix=".wav", delete=False
+    ) as temp:
+        audio_file = temp.name
+
+    try:
+        with wave.open(audio_file, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(sample_rate)
+            wav.writeframes(audio.tobytes())
+
+
+        segments, info = whisper.transcribe(
+            audio_file,
+            language="nl",
+            task="transcribe",
+            beam_size=5,
+            vad_filter=True,
+            condition_on_previous_text=False,
+            initial_prompt=(
+            "Dit is een gesprek met Jarvis, een AI-assistent. "
+            "Veelgebruikte commando's zijn: open Spotify, "
+            "pauzeer Spotify, hervat muziek, volgend nummer, "
+            "zet het volume op 40 procent, open Chrome, "
+            "stop Jarvis."
+        )
+    )
+
+
+        text = " ".join(
+            segment.text for segment in segments
+        ).strip()
+
+        print(f"Jij zei: {text}")
+        return text
+
+    finally:
+        os.remove(audio_file)
+
+
+
+
+def load_memory():
+    if os.path.exists(MEMORY_FILE):
+        try:
+            with open(MEMORY_FILE, "r", encoding="utf-8") as file:
+                saved = json.load(file)
+
+            if isinstance(saved, list):
+                valid = [
+                    item for item in saved
+                    if isinstance(item, dict)
+                    and item.get("role") in ("user", "assistant")
+                    and isinstance(item.get("content"), str)
+                ]
+                return valid
+        except (OSError, json.JSONDecodeError):
+            print("Geheugen kon niet worden geladen.")
+
+    return []
+
+
+def save_memory(history):
+    temporary = MEMORY_FILE + ".tmp"
+
+    with open(temporary, "w", encoding="utf-8") as file:
+        json.dump(history, file, ensure_ascii=False, indent=2)
+
+    os.replace(temporary, MEMORY_FILE)
+
+
+history = load_memory()
+
+print("JARVIS V2 is gestart.")
+print(f"{len(history)} eerdere berichten geladen.")
+print("Typ 'stop' om af te sluiten.\n")
+
+
+def set_volume(percent):
+    percent = max(0, min(100, percent))
+
+    device = AudioUtilities.GetSpeakers()
+    volume = device.EndpointVolume
+    volume.SetMasterVolumeLevelScalar(
+        percent / 100,
+        None
+    )
+
+    print(f"Windows volume: {percent}%")
+    speak(f"Volume set to {percent} percent.")
+
+
+def media_key(key_code):
+    user32 = ctypes.windll.user32
+
+    # Toets indrukken
+    user32.keybd_event(key_code, 0, 0, 0)
+
+    # Toets loslaten
+    user32.keybd_event(key_code, 0, 0x0002, 0)
+
+
+def control_music(action):
+    if action == "playpause":
+        media_key(0xB3)
+
+    elif action == "next":
+        media_key(0xB0)
+
+    elif action == "previous":
+        media_key(0xB1)
+
+
+
+
+def handle_command(text):
+    command = text.lower().strip().rstrip(".!?")
+
+    spotify_commands = [
+        "open spotify",
+        "open spotify alsjeblieft",
+        "jarvis open spotify",
+        "start spotify",
+        "open de spotify app"
+    ]
+
+    if command in spotify_commands:
+        try:
+            os.startfile("spotify:")
+        except OSError:
+            webbrowser.open("https://open.spotify.com")
+
+        print("JARVIS: Opening Spotify.")
+        speak("Certainly, sir. Opening Spotify.")
+        return True
+
+
+    # Herken Nederlandse en Engelse volumecommando's
+    volume_words = [
+        "volume", "geluid", "sound"
+    ]
+
+    if any(word in command for word in volume_words):
+        numbers = re.findall(r"\d+", command)
+
+        if numbers:
+            percent = int(numbers[0])
+            set_volume(percent)
+            return True
+
+
+    # Muziek pauzeren of hervatten
+
+    if any(phrase in command for phrase in [
+        "pauzeer muziek",
+        "pauzeer spotify",
+        "pause music",
+        "pause spotify",
+        "hervat muziek",
+        "hervat spotify",
+        "resume music",
+        "speel muziek af",
+        "play music",
+        "stop muziek",
+        "stop spotify",
+        "stop met afspelen"
+    ]):
+        control_music("playpause")
+        speak("Music playback toggled, sir.")
+        return True
+
+    if any(phrase in command for phrase in [
+        "volgend nummer",
+        "volgende liedje",
+        "next song",
+        "next track"
+    ]):
+        control_music("next")
+        speak("Skipping to the next track.")
+        return True
+
+
+    # Geluid dempen of weer aanzetten
+    if any(phrase in command for phrase in [
+        "zet geluid uit",
+        "zet geluid aan",
+        "mute",
+        "unmute"
+    ]):
+        pyautogui.press("volumemute")
+        print("Windows mute-status omgeschakeld.")
+        return True
+
+
+    return False
+
+
+
+
+while True:
+    user_input = input(
+        "Jij (enter=spreken):"
+    ).strip()
+
+    if not user_input:
+        user_input = listen() 
+
+    
+# Controleer stopcommando's na tekst- of spraakinvoer
+    if user_input.strip().lower().rstrip(".!?") in (
+        "stop",
+        "exit",
+        "jarvis stop",
+        "stop jarvis",
+        "afsluiten",
+        "sluit af"
+    ):
+        print("JARVIS: see you later.")
+        speak("See you later sir.")
+        break
+
+
+    if not user_input:
+        print("Jarvis heeft niets gehoord.")
+        continue
+
+
+
+    if not user_input:
+        continue
+
+
+    # Eerst kijken of Python de opdracht zelf kan uitvoeren
+    if handle_command(user_input):
+        continue
+
+
+
+
+    messages = [
+        {
+            "role": "system",
+            "content": SYSTEM_PROMPT
+        }
+    ] + history[-6:] + [
+        {
+            "role": "user",
+            "content": user_input
+        }
+    ]
+
+    payload = json.dumps({
+        "model": MODEL,
+        "messages": messages,
+        "stream": False,
+        "options": {
+            "temperature": 0.2
+        }
+    }).encode("utf-8")
+
+
+
+    request = urllib.request.Request(
+        "http://localhost:11434/api/chat",
+        data=payload,
+        headers={"Content-Type": "application/json"}
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            result = json.load(response)
+
+        answer = result["message"]["content"]
+
+        history.append({
+            "role": "user",
+            "content": user_input
+        })
+
+        history.append({
+            "role": "assistant",
+            "content": answer
+        })
+
+        print(f"\nJARVIS: {answer}\n")
+        save_memory(history)
+
+        speak(answer)
+
+    except (urllib.error.URLError, TimeoutError, OSError, KeyError) as error:
+        print(f"\nEr is iets misgegaan: {error}\n")
